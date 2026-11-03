@@ -1,0 +1,593 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\ours}{\textsc{BRB}}
+
+\title{\ours{}: Tool-Aware KV Cache Eviction for Agentic LLM Serving}
+\author{Mihir Deshpande}
+\date{November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+LLM-based coding agents alternate between model turns and tool calls. While a tool runs, the agent's
+KV cache stays resident on the GPU but is idle; when the KV pool is full, the serving engine must
+evict cached blocks, and an agent whose blocks were evicted pays a full prefill when it returns.
+Stock vLLM evicts in least-recently-used (LRU) order, which favours the agent that has been idle
+longest regardless of when it will return. We present \ours{}, an eviction policy that ranks paused
+sessions by their \emph{expected remaining pause}, estimated online from the observed durations of
+the same tool, and evicts the session expected to return last. We implement \ours{} in vLLM~0.31,
+port the released implementation of Continuum (a recent TTL-pinning and job-level scheduling
+method) to the same code base, and evaluate both against LRU and a Belady-style oracle by replaying
+recorded SWE-bench agent sessions against Qwen2.5-Coder-14B on an NVIDIA A100. When the server keeps
+up with load, \ours{} reduces the 99th-percentile time to first token (TTFT) of returning turns by
+34--56\% relative to LRU and closes 89--92\% of the LRU-to-oracle gap, whereas Continuum closes
+1--51\%. Under overload, Continuum's job-level scheduling dominates, and \ours{} combined with
+Continuum yields the lowest tail latency (9.8\,s versus 14.0\,s p99). Median TTFT is unchanged in
+the non-overloaded regime. We conclude that eviction order and request scheduling address different
+regimes and are complementary.
+\end{abstract}
+
+%======================================================================
+\section{Introduction}
+
+Agentic workloads differ from chat in two ways that matter to a serving engine. First, every turn
+resends a growing conversation, so automatic prefix caching can skip most of the prefill if the
+session's KV cache survives between turns. Second, turns are separated by tool calls whose duration
+ranges from milliseconds (\code{ls}) to minutes (dependency installation, test suites). During a
+tool call the session's KV blocks are cached but unreferenced and therefore eligible for eviction.
+
+Under memory pressure the engine must choose which cached blocks to reclaim. vLLM's V1 block pool
+keeps freed blocks in a queue ordered by release time and reclaims from its head, i.e.\ it applies
+LRU. For agents, recency is a poor proxy for future use: a session that has been idle for 45\,s in a
+50\,s test run is about to return, while a session that started a long installation 5\,s ago will
+not need its blocks for some time. The optimal offline policy (Belady's MIN) evicts the item whose
+next use lies furthest in the future; the question is how closely an online policy can approximate
+it from information the server can observe.
+
+\paragraph{Contributions.}
+\begin{enumerate}
+  \item \ours{}, an online eviction policy for vLLM that ranks paused sessions by expected remaining
+        pause, learned per tool without offline training, and evicts unreusable reply blocks first.
+  \item A faithful port of the released Continuum implementation~\cite{continuum} to the same vLLM
+        version, enabling a controlled comparison and the combination of both methods.
+  \item A trace-driven evaluation methodology: recorded agent sessions replayed with forced output
+        lengths, Poisson session arrivals with fixed seeds, KV pools sized from measured live KV,
+        and an oracle that bounds what eviction order alone can achieve.
+  \item Results on an A100 showing that eviction order governs tail latency while the server keeps
+        up, that job-level scheduling governs it under overload, and that the two compose.
+\end{enumerate}
+
+%======================================================================
+\section{Background}
+
+\paragraph{Prefill, decode and TTFT.}
+Serving a request has two phases. \emph{Prefill} processes all prompt tokens and produces their key
+and value tensors; \emph{decode} generates output tokens one at a time, each attending to all
+earlier keys and values. Time to first token (TTFT) is dominated by queueing and prefill. Decode
+speed per token is unaffected by whether the prompt prefix was cached.
+
+\paragraph{KV cache and prefix caching.}
+vLLM~\cite{vllm} stores keys and values in fixed-size blocks of 16 tokens in a preallocated GPU
+pool. Each full
+block is identified by a hash of its token prefix. When a new request's prefix matches cached
+blocks, those blocks are reused and only the uncached suffix is prefilled. For Qwen2.5-Coder-14B
+(48 layers, 8 KV heads, head dimension 128, bf16) one token occupies
+$48 \times 8 \times 128 \times 2 \times 2 = 196{,}608$ bytes, so a 15K-token session holds about
+2.9\,GB.
+
+\paragraph{Eviction in vLLM.}
+When a request finishes, its blocks return to a free queue but keep their hashes and remain
+reusable. Allocation takes blocks from the head of this queue; a block that still carries a hash is
+evicted at that moment. Blocks of a finished request are appended tail-first, so the tail of a
+prefix is reclaimed before its head. The result is LRU at block granularity.
+
+\paragraph{Belady's rule.}
+For a fixed reference sequence and uniform miss cost, evicting the item next referenced furthest in
+the future minimises the number of misses~\cite{belady}. It requires knowledge of the future and
+serves here as an upper reference for eviction order.
+
+\paragraph{Continuum.}
+Continuum~\cite{continuum} targets multi-turn agents. In its released implementation, when a request
+that is not the session's last finishes, its blocks are \emph{pinned} (not freed) for 2\,s if the
+tool it calls has averaged at most 2\,s, and are otherwise released to LRU. The waiting queue is
+ordered by pinned sessions first and then by the arrival time of the session's first request
+(job-level first-come-first-served, FCFS). Preemption chooses the running request of the most
+recently started job, and a pin is released early only to resolve a deadlock. The paper describes a
+cost-based TTL estimator; the authors' public release omits it and uses the fixed rule above.
+
+%======================================================================
+\section{Ideation and Evolution of the Design}
+\label{sec:ideation}
+
+The project began as \emph{tool-aware KV cache tiering}: predict each pause and decide, per paused
+session, whether to keep its KV on the GPU, offload it to CPU memory through LMCache, or discard it,
+and prefetch offloaded KV before the agent returns. Four findings redirected it.
+
+\begin{enumerate}
+  \item \textbf{Pause structure.} In 70 recorded SWE-bench sessions (Section~\ref{sec:traces}),
+        8.8\% of tool pauses exceed 5\,s yet account for 80.5\% of total pause time, and pause
+        length is predictable from the tool category for most categories. Idle KV time is therefore
+        concentrated in a few long, partly predictable pauses.
+  \item \textbf{Early offload does not pay.} In a discrete-event simulator calibrated on our
+        hardware, proactive offload, warm-up prefetch and ``offload long calls early'' all lost to
+        LMCache's default always-offload behaviour, even with perfect knowledge of pause lengths.
+  \item \textbf{Eviction order pays when memory is the bottleneck.} When the simulator was
+        configured as a faster, memory-bound GPU, choosing \emph{which} session to evict improved
+        goodput by up to 11\% with predictions and 34\% with perfect knowledge, and never reduced it.
+  \item \textbf{Our hardware was compute-bound.} On the available 2$\times$ RTX~2080~Ti, the
+        server saturated on compute (slow Turing attention kernels) before paused sessions occupied
+        a meaningful share of memory, leaving no room for a memory policy to act.
+\end{enumerate}
+
+The design was therefore reduced to an eviction policy: keep everything while there is room, and
+when space must be reclaimed, evict the session expected to stay away longest. Because the policy
+only reorders evictions, it applies with or without a CPU tier. To obtain a memory-bound regime we
+first used a faster-GPU emulator (Qwen2.5-Coder-0.5B with a fixed KV pool on the 2080~Ti), then moved
+the final experiments to a rented A100 with a 14B model, where the effect of eviction on TTFT is
+measurable directly.
+
+%======================================================================
+\section{Method}
+
+\subsection{Session tracking}
+The client attaches three fields to each request through vLLM's \code{vllm\_xargs}:
+\code{session\_id}; \code{program}, the tool the agent will run after this turn; and
+\code{pause\_s}, that tool's true duration. Only the oracle reads \code{pause\_s}, and its absence
+marks a session's last turn. In deployment the program name would come from the agent framework or
+from parsing the reply, as Continuum does. The scheduler reports each request's arrival and finish
+to a session table, which records for every paused session its tool, pause start time and the block
+chain of its last finished request.
+
+\subsection{Pause predictor}
+For each observed pause, the predictor appends the duration to ring buffers of the last 50 values
+under four keys, from most to least specific: (session, program), program, tool category, global.
+Tool categories group programs into \emph{test}, \emph{build}, \emph{install}, \emph{inspect},
+\emph{run} and \emph{other}. Let $e$ be the time a session has already been paused and $H$ the
+buffer of the first key holding at least five samples. The expected remaining pause is
+\begin{equation}
+  \hat{r}(e) =
+  \begin{cases}
+    \operatorname{median}\{\, x - e : x \in H,\ x > e \,\} & \text{if some } x \in H \text{ exceeds } e,\\
+    +\infty & \text{otherwise,}
+  \end{cases}
+  \label{eq:remaining}
+\end{equation}
+and sessions with no applicable history fall back to LRU order. Conditioning on $x > e$ makes the
+estimate account for elapsed time: a session paused longer than usual for its tool moves forward in
+the eviction order. The predictor learns online from the first request; there is no offline
+training. Optionally the shared keys are persisted to a small JSON file and reloaded at startup.
+
+\subsection{Eviction order}
+When the block pool must evict cached blocks, it calls the policy instead of popping the head of
+the free queue, and takes victims in this order:
+\begin{enumerate}
+  \item \textbf{Orphan blocks}: cached blocks that left a session's chain without being reused,
+        mainly the KV of a generated reply that the next prompt does not contain (the agent's
+        history is re-tokenised and need not match the generated tokens).
+  \item \textbf{Paused sessions}, in decreasing $\hat{r}$, ties broken by least recent use. Within a
+        session, blocks are taken from the tail, so a partly evicted session keeps its prefix.
+  \item \textbf{LRU fallback} when no paused session holds evictable blocks.
+\end{enumerate}
+Blocks with a non-zero reference count (shared with a running request) are never taken. The ranking
+is recomputed when the session set changes and at most every 0.25\,s otherwise. The
+\textbf{oracle} uses the same mechanism with $r = p - e$, where $p$ is the true pause.
+
+\subsection{Combined configuration}
+\ours{}'s eviction order and Continuum's pins and queue order act on different mechanisms and can be
+enabled together (\code{remaining+continuum}). Pinned blocks have a non-zero reference count and are
+skipped by \ours{}; all other evictions follow \ours{}'s order.
+
+\subsection{Implementation}
+All changes are Python-only edits to vLLM~0.31.0 (\code{block\_pool.py}, \code{scheduler.py}, and
+two new modules, \code{brb\_sessions.py} and \code{brb\_continuum.py}), selected by the environment
+variables \code{BRB\_POLICY} $\in$ \{\code{remaining}, \code{oracle}\} and
+\code{BRB\_SCHED=continuum}. With neither set, the engine is unmodified vLLM. The policy class is
+shared with the simulator.
+
+%======================================================================
+\section{Experimental Setup}
+
+\subsection{Workload traces}
+\label{sec:traces}
+We recorded 70 sessions of mini-SWE-agent~2.4.6 driven by Claude Haiku~5.5 on SWE-bench
+tasks~\cite{swebench}: 50 from
+SWE-bench Verified (Python) and 20 from SWE-bench Multilingual (Rust, Go, Java, C/C++). The task
+prompt required reproducing the bug, re-running the reproduction after the fix, and running the
+repository's tests, which produces realistic test, build and install pauses. Contexts were capped at
+15.5K Qwen tokens. Table~\ref{tab:traces} summarises the traces. A fixed, stratified 80/20 split
+yields 56 training sessions (40 Verified, 16 Multilingual), which are the sessions replayed.
+
+\begin{table}[h]
+\centering
+\caption{Recorded agent sessions (all 70).}
+\label{tab:traces}
+\small
+\begin{tabular}{lr}
+\toprule
+Metric & Value \\
+\midrule
+Turns per session (p50 / p90 / max) & 10 / 16 / 24 \\
+Final context, Qwen tokens (p50 / p90 / max) & 6.3K / 9.4K / 15.2K \\
+Tool pauses (p10 / p50 / p90 / p99 / max) & 0.04 / 0.08 / 4.4 / 39.5 / 126\,s \\
+Pauses $>$5\,s: share of pauses / of pause time & 8.8\% / 80.5\% \\
+Pauses $>$30\,s: share of pauses / of pause time & 1.9\% / 44.2\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Replay harness}
+Each session is replayed against vLLM's OpenAI-compatible endpoint from the same machine, so network
+latency does not enter TTFT. For every turn the harness sends the recorded prompt (system prompt,
+history and tool outputs), forces the recorded output length (\code{min\_tokens} = \code{max\_tokens},
+temperature 0, streaming), and after the reply sleeps for the recorded tool pause before sending the
+next turn. The recorded reply, not the generated one, enters the next prompt, so the content the
+model generates does not affect the workload. Each replayed session carries a random 62-bit salt in
+its first message, which prevents prefix sharing between two replays of the same trace. A run has a
+120\,s warm-up, a 600\,s measurement window and a 120\,s drain; metrics include only requests sent in
+the window.
+
+\subsection{Arrival process and random seeds}
+Sessions arrive as a Poisson process with rate $\lambda = L/60\ \text{s}^{-1}$, where $L$ is the load
+in sessions per minute. Each arrival draws a session uniformly from the training set and a salt. A
+single seed initialises the generator that produces arrival times, session choices and salts, so a
+given seed defines the workload exactly. All policies are evaluated on identical workloads per seed,
+and differences within a seed are attributable to the policy. Three seeds (0, 1, 2) estimate
+variance across workloads. At $L = 8$ the seeds produced 80, 70 and 86 session arrivals in the
+measurement window, respectively (expected value 80).
+
+\subsection{Hardware and software}
+Table~\ref{tab:setup} lists the configuration. The CPU tier (LMCache) is disabled in all A100 runs,
+so an evicted prefix must be recomputed; this makes the cost of each eviction decision visible in
+TTFT.
+
+\begin{table}[h]
+\centering
+\caption{A100 experimental configuration.}
+\label{tab:setup}
+\small
+\begin{tabular}{ll}
+\toprule
+Component & Setting \\
+\midrule
+GPU & 1$\times$ NVIDIA A100-SXM4-80GB (Runpod Secure Cloud), 24 vCPU, 117\,GB RAM \\
+Serving engine & vLLM 0.31.0 fork, V1 engine, FlashAttention, prefix caching on \\
+Model & Qwen2.5-Coder-14B-Instruct, bf16, tensor parallel 1 \\
+KV block size / bytes per token & 16 tokens / 192\,KiB \\
+KV pool & fixed via \code{--num-gpu-blocks-override}: 82K or 109K tokens \\
+CPU tier & none (an evicted prefix is recomputed) \\
+Load & 8 sessions/min, Poisson \\
+Seeds & 0, 1, 2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Load selection and pool sizing}
+The operating point is fixed before any policy run, so no policy influences the load or pool at
+which it is judged.
+\begin{enumerate}
+  \item \textbf{Capacity probes.} With the full KV pool (about 205K tokens) and stock vLLM, the
+        harness replays loads of 4, 8, 12, \dots{} sessions/min and stops at the first load that
+        fails. A load keeps up if at least 98\% of returning turns have TTFT $\le$ 2\,s, the average
+        waiting queue is at most one request, no request fails, and the share of agent time spent
+        in tool calls is at least 0.7 times its value at the lowest load. The last criterion
+        detects queue build-up that a short window hides. Loads 4 and 8 passed; load 12 failed it
+        (0.170 versus 0.290, ratio 0.59), so $L = 8$.
+  \item \textbf{Pool sizes.} From the full-pool run at $L = 8$ we compute the time-averaged live KV,
+        $\bar{K} = 37{,}417$ tokens held by running requests plus $17{,}094$ by paused sessions,
+        $\bar{K} \approx 54.5$K. Pools are set to $1.5\bar{K} \approx 82$K and $2\bar{K} \approx
+        109$K tokens: tight enough that paused sessions are evicted, loose enough that running
+        requests fit.
+\end{enumerate}
+
+\subsection{Policies and run matrix}
+Five configurations are compared: \code{lru} (stock vLLM), \code{continuum}, \code{remaining}
+(\ours{}), \code{remaining+continuum}, and \code{oracle}. Each runs at both pools and three seeds,
+giving 30 runs of about 14 minutes each, executed sequentially by an unattended queue that restarts
+the server for every run. The total A100 time was about 9.5 hours (about \$17).
+
+%======================================================================
+\section{Evaluation Criteria}
+\label{sec:criteria}
+
+\begin{description}
+  \item[Returning-turn TTFT (p50, p90, p99).] A \emph{returning turn} is any turn after a session's
+        first. Only returning turns can benefit from a surviving cache, so first turns are excluded
+        to avoid diluting the effect. TTFT is the metric eviction affects: a miss forces a prefill of
+        the evicted prefix before the first token, while decode speed is unchanged. The tail (p99)
+        is emphasised because eviction decides \emph{which} turns suffer, a minority of turns.
+        With 640--720 returning turns per run, p99 reflects the slowest six to seven turns, so we
+        report the mean of per-seed p99 together with its standard deviation and a pooled p99 over
+        all seeds' turns.
+  \item[Share of returning turns with TTFT $\le$ 1\,s.] A threshold view of the same distribution
+        that is robust to individual outliers.
+  \item[Recomputed tokens.] The sum over returning turns of prompt tokens not served from cache.
+        This measures the mechanism directly and is less sensitive to timing noise than latency.
+  \item[Gap closed.] For a metric $M$ (lower is better) and policy $\pi$,
+        \begin{equation}
+          G_\pi = \frac{M_{\text{LRU}} - M_\pi}{M_{\text{LRU}} - M_{\text{oracle}}},
+        \end{equation}
+        the fraction of the headroom between LRU and the oracle that $\pi$ realises. It separates a
+        strong policy from a weak problem. $G_\pi$ is meaningful only for policies that change
+        eviction order alone; policies that also change scheduling can exceed 100\%.
+  \item[Job completion time (JCT).] Time from a session's arrival to the end of its last turn, the
+        metric reported by Continuum. It is computed over sessions that arrived in the window and
+        completed under \emph{every} policy for the same seed, so all policies are timed on the same
+        jobs. JCT includes tool time, which no serving policy can shorten.
+  \item[First-turn TTFT.] Reported under overload to detect starvation of new sessions caused by
+        queue reordering.
+\end{description}
+
+%======================================================================
+\section{Results}
+
+\subsection{Two regimes}
+Five of the six (pool, seed) cells kept up with load: across their 25 runs the average waiting queue
+never exceeded 0.025 requests and two preemptions occurred in total. The cell (82K, seed 2) did not:
+its workload contained 86 arrivals in the window, and every policy accumulated a queue (7.0--9.0
+waiting requests on average under policies without Continuum). Because averages that mix the two regimes are dominated by the overloaded cell,
+we report them separately.
+
+\subsection{Non-overloaded regime}
+
+\begin{table}[h]
+\centering
+\caption{Returning-turn TTFT when the server keeps up (82K: seeds 0--1; 109K: seeds 0--2). p50, p90
+and p99 are means of per-seed values; $\pm$ is the standard deviation of per-seed p99. Recompute is
+thousands of uncached prompt tokens on returning turns. $G$ is gap closed on pooled p99 and on
+recompute.}
+\label{tab:keepup}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llrrrrrrr}
+\toprule
+Pool & Policy & p50 (s) & p90 (s) & p99 (s) & $\pm$ & $\le$1\,s & Recompute & $G$ (p99 / rec.) \\
+\midrule
+\multirow{5}{*}{82K}
+ & LRU                 & 0.145 & 0.258 & 1.130 & 0.17 & 98.73\% & 417K & -- \\
+ & Continuum           & 0.145 & 0.260 & 1.044 & 0.17 & 98.88\% & 415K & 1\% / 2\% \\
+ & \ours{}             & 0.146 & 0.243 & \textbf{0.496} & 0.06 & 99.93\% & 353K & \textbf{92\%} / 83\% \\
+ & \ours{} + Continuum & 0.146 & 0.248 & 0.482 & 0.04 & 99.93\% & 354K & 92\% / 81\% \\
+ & Oracle              & 0.145 & 0.242 & 0.459 & 0.03 & 100.00\% & 340K & -- \\
+\midrule
+\multirow{5}{*}{109K}
+ & LRU                 & 0.154 & 0.276 & 0.959 & 0.71 & 99.17\% & 414K & -- \\
+ & Continuum           & 0.153 & 0.269 & 0.727 & 0.38 & 99.25\% & 409K & 51\% / 13\% \\
+ & \ours{}             & 0.153 & 0.263 & \textbf{0.634} & 0.35 & 99.64\% & 390K & \textbf{89\%} / 62\% \\
+ & \ours{} + Continuum & 0.152 & 0.257 & 0.638 & 0.36 & 99.64\% & 384K & 99\% / 77\% \\
+ & Oracle              & 0.152 & 0.256 & 0.491 & 0.08 & 99.80\% & 376K & -- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=9pt, width=0.92\linewidth, height=5.4cm,
+  ylabel={p99 returning TTFT (s)}, ymin=0, ymax=1.3,
+  symbolic x coords={82K,109K}, xtick=data, enlarge x limits=0.45,
+  legend style={at={(0.5,1.03)}, anchor=south, legend columns=5, font=\footnotesize, draw=none},
+  nodes near coords, every node near coord/.append style={font=\tiny, rotate=90, anchor=west},
+  tick label style={font=\small}]
+\addplot[fill=gray!55]   coordinates {(82K,1.130) (109K,0.959)};
+\addplot[fill=orange!60] coordinates {(82K,1.044) (109K,0.727)};
+\addplot[fill=teal!70]   coordinates {(82K,0.496) (109K,0.634)};
+\addplot[fill=teal!35]   coordinates {(82K,0.482) (109K,0.638)};
+\addplot[fill=white, draw=black, dashed] coordinates {(82K,0.459) (109K,0.491)};
+\legend{LRU, Continuum, \ours{}, \ours{}+Continuum, Oracle}
+\end{axis}
+\end{tikzpicture}
+\caption{Mean per-seed p99 TTFT of returning turns in the non-overloaded regime.}
+\label{fig:keepup}
+\end{figure}
+
+Table~\ref{tab:keepup} and Figure~\ref{fig:keepup} show the following.
+\begin{itemize}
+  \item \ours{} reduces p99 TTFT by 56\% (82K) and 34\% (109K) relative to LRU, and closes 92\% and
+        89\% of the LRU-to-oracle gap on pooled p99. It also reduces recomputed tokens by 15\% and
+        6\%, closing 83\% and 62\% of that gap. Its p99 variance across seeds is lower than LRU's.
+  \item Continuum improves on LRU by 8\% (82K) and 24\% (109K) on p99 and closes 1\% and 51\% of
+        the gap. Its pins cover only tools averaging at most 2\,s; longer pauses, which hold most idle
+        KV, fall back to LRU.
+  \item Adding Continuum to \ours{} changes p99 by at most 3\% in either direction: without a queue,
+        Continuum's scheduling has nothing to reorder.
+  \item Median TTFT is 0.145--0.154\,s for all policies. Most returning turns hit their cache under
+        any policy, so eviction order affects the tail and not the median.
+  \item JCT differs little (Table~\ref{tab:jct}): \ours{} shortens mean JCT by 2.0\% at 82K and 0.8\%
+        at 109K relative to LRU.
+\end{itemize}
+
+\subsection{Overloaded regime}
+
+\begin{table}[h]
+\centering
+\caption{The overloaded cell (82K, seed 2). Waiting and preemptions are run averages and counts.}
+\label{tab:overload}
+\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+Policy & p50 (s) & p99 (s) & $\le$1\,s & Recompute & First-turn p99 (s) & Waiting & Preempt. \\
+\midrule
+LRU                 & 10.07 & 22.49 & 28.9\% & 2377K & 21.8 & 9.0 & 15 \\
+Continuum           & 0.184 & 13.95 & 88.5\% & 914K & 44.6 & 1.1 & 19 \\
+\ours{}             & 9.04 & 20.64 & 29.9\% & 2347K & 20.4 & 8.4 & 8 \\
+\ours{} + Continuum & \textbf{0.179} & \textbf{9.83} & \textbf{89.6\%} & \textbf{876K} & 26.4 & 1.0 & 20 \\
+Oracle              & 7.42 & 18.85 & 34.4\% & 2288K & 18.6 & 7.0 & 15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Under overload (Table~\ref{tab:overload}) the queue, not eviction order, determines latency.
+\begin{itemize}
+  \item Without Continuum, all policies queue 7--9 requests on average and the median returning
+        turn waits 7--10\,s. Even the oracle reduces p99 only from 22.5\,s to 18.9\,s.
+  \item Continuum's job-level FCFS keeps the queue near one request and restores a 0.18\,s median.
+        Mean JCT falls from 205\,s (LRU) to 91\,s (Table~\ref{tab:jct}).
+  \item \ours{} combined with Continuum gives the lowest tail: p99 falls a further 30\%, from
+        14.0\,s to 9.8\,s, and recomputation falls 4\%.
+  \item Continuum's ordering penalises new sessions: first-turn p99 doubles relative to LRU
+        (44.6\,s versus 21.8\,s). The combined configuration reduces this to 26.4\,s but does not
+        remove it.
+\end{itemize}
+
+\subsection{Job completion time}
+
+\begin{table}[h]
+\centering
+\caption{Job completion time over sessions completed under every policy (same seeds).}
+\label{tab:jct}
+\small
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Cell & Jobs & LRU & Continuum & \ours{} & \ours{}+Cont. & Oracle \\
+\midrule
+82K, seeds 0--1 (mean / p90, s)  & 143 & 68.3 / 103.9 & 68.4 / 104.1 & 66.9 / 98.1 & 66.9 / 98.2 & 66.6 / 97.7 \\
+109K, seeds 0--2 (mean / p90, s) & 228 & 73.1 / 115.9 & 73.1 / 114.6 & 72.5 / 112.9 & 72.3 / 109.7 & 71.8 / 105.0 \\
+82K, seed 2 (mean / p90, s)      & 53  & 205.3 / 337.5 & 91.2 / 130.5 & 196.4 / 319.0 & 91.0 / 137.1 & 175.4 / 289.9 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Preliminary results on smaller hardware}
+Before the A100 runs, the policy was evaluated on the 2080~Ti in emulator mode (0.5B model, fixed
+pool, load 8, three seeds, LMCache CPU tier enabled). \ours{} reduced tokens reloaded from CPU from
+282K to 192K at a 45K pool (oracle 121K; 56\% of the gap) and from 109K to 38K at 60K (oracle 15K;
+76\%). TTFT did not differ, since a 0.5B reload costs milliseconds. Without the CPU tier at 60K,
+p99 was 0.54 (LRU), 0.34 (\ours{}) and 0.20\,s (oracle). These results are consistent in direction
+with the A100 results but are not used for the main claims.
+
+%======================================================================
+\section{Discussion}
+
+\paragraph{Why recency fails for agents.}
+LRU evicts the session idle longest. With heavy-tailed tool pauses, a long elapsed time is weak
+evidence of a long \emph{remaining} time once the tool's typical duration is known: a session 45\,s
+into a 50\,s test run should be kept. Equation~\eqref{eq:remaining} uses exactly this conditional
+information, and the near-oracle results indicate that per-tool history captures most of it.
+
+\paragraph{Why Continuum gains little when the server keeps up.}
+Continuum protects sessions only during short tool calls (at most 2\,s on average), which hold little
+idle KV. Long pauses, where eviction decisions matter, receive no protection and fall back to LRU.
+Its scheduling component has no queue to reorder in this regime.
+
+\paragraph{Eviction and scheduling are complementary.}
+Eviction order determines which turns miss when memory is the constraint; queue order determines
+how long requests wait when compute is the constraint. Each method addresses one, and the combined
+configuration was best or tied-best in every cell.
+
+\paragraph{The oracle is not a lower bound on latency.}
+The oracle optimises eviction order under the assumptions of Belady's rule: uniform miss cost and a
+fixed reference sequence. Miss cost here grows with prefix length, and eviction alters timing and
+therefore the future sequence. Policies can thus match or occasionally beat the oracle on p99
+within noise (e.g.\ 109K, seed 0: identical cached share, p99 0.43 versus 0.46\,s), and policies that
+change scheduling can exceed it substantially.
+
+\paragraph{Remaining weaknesses in Continuum's scheduling.}
+The overloaded cell exposes points that could be improved: new-session starvation under job-level
+FCFS (bounded waiting or aging), pin decisions that ignore memory pressure, a fixed 2\,s rule that
+pins every unseen tool, early pin release by pin end time rather than expected return, and
+preemption that ignores the work lost. \ours{}'s predictor provides the estimate several of these
+need.
+
+%======================================================================
+\section{Threats to Validity and Limitations}
+
+\begin{itemize}
+  \item \textbf{Scope of evidence.} One model (14B), one load (8 sessions/min), two pool sizes and
+        three seeds. The overloaded regime is represented by a single cell.
+  \item \textbf{Tail estimates.} p99 is determined by six to seven turns per run; differences
+        below roughly 0.05\,s are within run-to-run noise.
+  \item \textbf{Context length.} Traces are capped at 15.5K tokens. Production coding agents often
+        exceed 50K tokens, where a miss costs seconds of prefill and memory pressure is higher. The
+        effect of eviction order is expected to grow with context length but has not been measured.
+  \item \textbf{Trace provenance.} Traces were recorded with Claude Haiku and replayed through
+        Qwen2.5-Coder with forced output lengths; the model's outputs do not affect the workload,
+        but the workload reflects one agent framework and one task distribution.
+  \item \textbf{Tool identity.} The harness supplies the next tool's name; a deployment must obtain
+        it from the agent framework or by parsing the reply.
+  \item \textbf{Baseline fidelity.} Continuum is ported from the authors' public release, which
+        uses a fixed pin rule rather than the paper's TTL estimator. The paper's estimator may
+        perform differently.
+  \item \textbf{No CPU tier.} All A100 runs recompute evicted prefixes. With a CPU tier the cost of
+        a miss is lower, and the TTFT benefit of eviction order would be correspondingly smaller,
+        although the 0.5B results show the policy still reduces reload volume.
+  \item \textbf{Validity issues found and corrected.} An early version of the policy omitted
+        generated-reply blocks from tracking, so only LRU could evict them and the policy evicted
+        sessions about to return; those runs were discarded. Results from a thermally throttling GPU
+        on the development machine were also discarded.
+\end{itemize}
+
+%======================================================================
+\section{Conclusion}
+
+Tool-aware eviction is a small, training-free change to vLLM's block pool that approximates
+Belady's rule for agentic workloads. On recorded SWE-bench sessions served by a 14B model on an
+A100, it reduces the p99 TTFT of returning turns by 34--56\% relative to LRU and realises
+89--92\% of the improvement available from perfect knowledge of pause lengths, while leaving median
+latency unchanged. Continuum's TTL pinning contributes little in this regime; its job-level
+scheduling is decisive under overload, where combining it with \ours{} gives the lowest tail
+latency observed. Eviction order and scheduling therefore address different bottlenecks and should
+be deployed together.
+
+\paragraph{Future work.}
+(i)~Evaluate long-context traces (64K--128K tokens), where misses are costlier; (ii)~address the
+scheduling weaknesses identified above, in particular new-session starvation and pressure-aware
+pinning using \ours{}'s predictor; (iii)~extend to further models, loads and a CPU tier; and
+(iv)~upstream a pluggable eviction interface to vLLM with \ours{} as an out-of-tree plugin.
+
+%======================================================================
+\appendix
+\section{Reproduction}
+
+\begin{small}
+\begin{verbatim}
+# Server for one run (KV pool in tokens; policy via environment)
+BRB_POLICY=remaining BRB_SCHED=continuum NO_LMCACHE=1 PROFILE=a100 \
+  scripts/emu_run.sh 0 82000 8 a100-14b-nocpu-remaining+continuum --seed 0
+
+# Whole matrix, unattended (load and pools fixed from the probe run)
+LOAD=8 POOLS="82000 109000" POLICIES="lru continuum remaining remaining+continuum oracle" \
+  scripts/a100_queue.sh nocpu 14b
+
+# Comparison (optionally leaving out runs)
+python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle \
+  [--skip 82000/seed2]
+\end{verbatim}
+\end{small}
+
+Code: \url{https://github.com/mihirrd/agent-kv-cache} (harness, analysis) and branch \code{brb} of
+\url{https://github.com/mihirrd/vllm} (engine changes).
+
+\begin{thebibliography}{9}
+\bibitem{belady} L.~A.~Belady. A study of replacement algorithms for a virtual-storage computer.
+  \emph{IBM Systems Journal}, 5(2):78--101, 1966.
+\bibitem{continuum} H.~Li et al. Continuum: Efficient and robust multi-turn LLM agent scheduling with
+  KV cache time-to-live. arXiv:2511.02230, 2025.
+\bibitem{vllm} W.~Kwon et al. Efficient memory management for large language model serving with
+  PagedAttention. In \emph{Proc.\ SOSP}, 2023.
+\bibitem{swebench} C.~E.~Jimenez et al. SWE-bench: Can language models resolve real-world GitHub
+  issues? In \emph{Proc.\ ICLR}, 2024.
+\end{thebibliography}
+
+\end{document}
