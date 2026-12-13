@@ -16,7 +16,8 @@ runs out, evicts the paused session expected to stay away the longest.
 Qwen2.5-Coder-14B on one A100, 56 recorded SWE-bench agent sessions replayed at 8 sessions/min,
 3 seeds, 2 KV pool sizes. Compared with stock vLLM (LRU) on identical workloads:
 
-- p99 time to first token (TTFT) of returning turns: **-56%** (82K-token pool) and **-34%** (109K).
+- p99 time to first token (TTFT) of returning turns, all seeds pooled: **-55%** (82K-token pool) and
+  **-43%** (109K).
 - Cache misses: 63 -> 27. A perfect-knowledge oracle gets 9, so 86% of LRU's misses come from its
   eviction order, not from lack of memory.
 - BRB closes 89-92% of the gap between LRU and the oracle. Median TTFT and decode speed are unchanged.
@@ -109,7 +110,7 @@ uv run python -m brb.sessions traces/raw/verified traces/sessions/verified.jsonl
 uv run python -m brb.sessions traces/raw/multilingual traces/sessions/multilingual.jsonl
 ```
 
-To record new traces instead (needs Docker and `ANTHROPIC_API_KEY`; costs about $0.40 for all 70;
+To record new traces instead (needs Docker and `ANTHROPIC_API_KEY`;
 new traces give a different workload, so numbers will differ from the report):
 
 ```bash
@@ -178,17 +179,21 @@ TTFT and cached tokens), `metrics.jsonl` (Prometheus scrapes), `summary.json`, `
 ## 6. Tables
 
 ```bash
-# Report Tables 2 and 3 (TTFT, recompute, gap closed) and the job completion time table
-uv run python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle
-
-# The same, leaving out the overloaded cell (the report's "server keeps up" rows)
+# Report Table 2 (TTFT, recompute, gap closed) and the first two rows of the job completion time
+# table: the overloaded cell (82K pool, seed 2) is left out
 uv run python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle --skip 82000/seed2
+
+# All cells, including the overloaded one
+uv run python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle
 
 # Report Table 1: misses by pause length and time per output token (needs jq), one row per run
 scripts/misses.sh results/replay a100-14b-nocpu lru continuum remaining remaining+continuum oracle
 ```
 
 The report's Table 1 sums `scripts/misses.sh` rows over the five cells other than `82000/seed2`.
+Table 3 (the overloaded cell): its p50, p99, share under 1 s and recompute come from the 82K rows of
+`brb.compare ... --skip 82000/seed0 --skip 82000/seed1`; first-turn p99 and waiting come from
+`summary.json` in each policy's `load8/82000/seed2/`.
 
 ## Notes on reproducibility
 

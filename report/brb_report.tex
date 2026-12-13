@@ -37,7 +37,7 @@ cache sits idle on the GPU; when memory runs out, vLLM evicts the least recently
 regardless of which agent is about to come back. We built \ours{}, a training-free eviction policy
 for vLLM~0.31.0 that learns per-tool pause lengths online and evicts the paused session expected to
 stay away longest. Replaying 56 recorded SWE-bench agent sessions against Qwen2.5-Coder-14B on an
-A100, \ours{} cuts the 99th-percentile time to first token (TTFT) of returning turns by 34--56\%
+A100, \ours{} cuts the 99th-percentile time to first token (TTFT) of returning turns by 43--55\%
 versus stock vLLM, removes 57\% of cache misses (63 to 27), and closes 89--92\% of the gap to a
 perfect-knowledge oracle, with unchanged median TTFT and decode speed. The released Continuum
 baseline closes only 1--51\% of that gap, but its scheduling wins under overload, where the two
@@ -111,7 +111,7 @@ The paper describes a cost-based pin-time estimator that the public release does
 The client attaches fields to each request through vLLM's existing \code{vllm\_xargs} channel:
 \code{session\_id} and \code{program}, the tool the agent will run after this turn (e.g.\
 \code{pytest}, \code{cargo}). The oracle also receives \code{pause\_s}, the true pause from the
-trace; \ours{} never reads it. The scheduler reports each request's arrival and finish to a session
+trace; \ours{} never reads it. (The Continuum port uses only its presence, to detect a session's last turn, a flag Continuum also expects from the client.) The scheduler reports each request's arrival and finish to a session
 table, which records, for every paused session, its tool, pause start time and the block chain of
 its last prompt.
 
@@ -128,7 +128,7 @@ least five samples. The expected remaining pause is
 Conditioning on $x > e$ uses elapsed time the way LRU cannot: a session early in a long tool call
 ranks high for eviction, a session near the usual end of its tool's pause is kept, and a session that
 has outlasted every recorded pause of its tool is treated as not coming back soon and goes first.
-Sessions without history fall back to LRU. The predictor learns online; there is no offline training.
+A session whose tool has no history at any key is ranked after all predicted sessions, and such sessions are ordered among themselves by LRU. The predictor learns online; there is no offline training.
 
 \subsection{Eviction order}
 When the block pool must evict cached blocks, it first uses free blocks that hold no cached data,
@@ -143,7 +143,7 @@ sessions changes and otherwise at most every 0.25\,s. The \textbf{oracle} uses t
 $r = p - e$ for the true pause $p$.
 
 \subsection{Implementation and tools}
-The change is Python-only, about 600 lines on top of v0.31.0 in branch \code{brb} of our vLLM fork:
+The change is Python-only, about 430 lines on top of v0.31.0 in branch \code{brb} of our vLLM fork:
 a hook in \code{block\_pool.py} (\code{get\_new\_blocks} calls the policy instead of popping the
 queue head), session bookkeeping in \code{scheduler.py}, and two new modules,
 \code{brb\_sessions.py} (predictor and ranking) and \code{brb\_continuum.py} (the Continuum port:
@@ -151,7 +151,7 @@ pins, job-level FCFS, preemption order). Environment variables select the config
 \code{BRB\_POLICY=remaining|oracle} and \code{BRB\_SCHED=continuum}; with neither set the engine is
 stock vLLM. Around the engine we built a trace recorder
 (mini-SWE-agent~\cite{minisweagent} driven by Claude Haiku~5.5 through LiteLLM), a replay harness
-(asyncio and httpx against vLLM's OpenAI API), analysis scripts and 84 tests (6 need a GPU). Development used 2$\times$RTX~2080~Ti; final runs used one
+(asyncio and httpx against vLLM's OpenAI API), analysis scripts and 84 test functions (6 need a GPU). Development used 2$\times$RTX~2080~Ti; final runs used one
 rented A100 (Section~\ref{sec:setup}).
 
 \subsection{Simplifying assumptions}
@@ -192,13 +192,13 @@ latency enters TTFT.
 FlashAttention, Qwen2.5-Coder-14B-Instruct in bf16, no CPU tier.
 
 \textbf{Operating point, fixed before any policy run.} Capacity probes with stock vLLM and the full
-pool (205K tokens) at loads 4, 8, 12: load 12 fell behind (queue build-up), so $L = 8$. At $L = 8$
+pool (about 212K tokens) at loads 4, 8, 12: load 12 fell behind (queue build-up), so $L = 8$. At $L = 8$
 the time-averaged live KV was 54.5K tokens (37.4K running, 17.1K paused). We set the pool to
 $1.5\times$ and $2\times$ that: \textbf{82K and 109K tokens}, tight enough that paused sessions get
 evicted, loose enough that running requests fit.
 
 \textbf{Configurations.} LRU (stock vLLM), Continuum, \ours{}, \ours{}+Continuum, and the oracle;
-2 pools $\times$ 3 seeds each, 30 runs of 14 minutes, about 9.5 A100-hours (\$17).
+2 pools $\times$ 3 seeds each, 30 runs of 14 minutes, about 9.5 A100-hours.
 
 \textbf{Metrics.} TTFT of \emph{returning turns} (every turn after a session's first, since only
 those can hit a surviving cache), at p50/p90/p99; \emph{recomputed tokens} (uncached prompt tokens on
@@ -250,38 +250,40 @@ thousands of tokens of history.
 
 \begin{table}[t]
 \centering
-\caption{Returning-turn TTFT when the server keeps up (82K: seeds 0--1; 109K: seeds 0--2). p50, p90,
-p99 are means of per-seed values; $\pm$ is the standard deviation of per-seed p99. Recompute is
-uncached prompt tokens on returning turns. $G$ is the gap closed on pooled p99 and on recompute.}
+\caption{Returning-turn TTFT when the server keeps up (82K: seeds 0--1; 109K: seeds 0--2). p50, p90 and
+p99 per seed are means over seeds ($\pm$ standard deviation of per-seed p99). Pooled p99 puts all
+seeds' returning turns in one distribution (about 1,350 turns at 82K, 2,200 at 109K) and is the
+headline tail metric. Recompute is uncached prompt tokens on returning turns. $G$ is the gap closed
+on pooled p99 and on recompute.}
 \label{tab:keepup}
 \small
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{llrrrrrrr}
 \toprule
-Pool & Policy & p50 (s) & p90 (s) & p99 (s) & $\pm$ & $\le$1\,s & Recompute & $G$ (p99 / rec.) \\
+Pool & Policy & p50 (s) & p90 (s) & p99 per seed (s) & p99 pooled (s) & $\le$1\,s & Recompute & $G$ (p99 / rec.) \\
 \midrule
 \multirow{5}{*}{82K}
- & LRU (stock)         & 0.145 & 0.258 & 1.130 & 0.17 & 98.73\% & 417K & -- \\
- & Continuum           & 0.145 & 0.260 & 1.044 & 0.17 & 98.88\% & 415K & 1\% / 2\% \\
- & \ours{}             & 0.146 & 0.243 & \textbf{0.496} & 0.06 & 99.93\% & 353K & \textbf{92\%} / 83\% \\
- & \ours{} + Continuum & 0.146 & 0.248 & 0.482 & 0.04 & 99.93\% & 354K & 92\% / 81\% \\
- & Oracle              & 0.145 & 0.242 & 0.459 & 0.03 & 100.00\% & 340K & -- \\
+ & LRU (stock)         & 0.145 & 0.258 & 1.130 $\pm$ 0.17 & 1.119 & 98.73\% & 417K & -- \\
+ & Continuum           & 0.145 & 0.260 & 1.044 $\pm$ 0.17 & 1.112 & 98.88\% & 415K & 1\% / 2\% \\
+ & \ours{}             & 0.146 & 0.243 & 0.496 $\pm$ 0.06 & \textbf{0.509} & 99.93\% & 353K & \textbf{92\%} / 83\% \\
+ & \ours{} + Continuum & 0.146 & 0.248 & 0.482 $\pm$ 0.04 & 0.509 & 99.93\% & 354K & 92\% / 81\% \\
+ & Oracle              & 0.145 & 0.242 & 0.459 $\pm$ 0.03 & 0.452 & 100.00\% & 340K & -- \\
 \midrule
 \multirow{5}{*}{109K}
- & LRU (stock)         & 0.154 & 0.276 & 0.959 & 0.71 & 99.17\% & 414K & -- \\
- & Continuum           & 0.153 & 0.269 & 0.727 & 0.38 & 99.25\% & 409K & 51\% / 13\% \\
- & \ours{}             & 0.153 & 0.263 & \textbf{0.634} & 0.35 & 99.64\% & 390K & \textbf{89\%} / 62\% \\
- & \ours{} + Continuum & 0.152 & 0.257 & 0.638 & 0.36 & 99.64\% & 384K & 99\% / 77\% \\
- & Oracle              & 0.152 & 0.256 & 0.491 & 0.08 & 99.80\% & 376K & -- \\
+ & LRU (stock)         & 0.154 & 0.276 & 0.959 $\pm$ 0.71 & 0.935 & 99.17\% & 414K & -- \\
+ & Continuum           & 0.153 & 0.269 & 0.727 $\pm$ 0.38 & 0.706 & 99.25\% & 409K & 51\% / 13\% \\
+ & \ours{}             & 0.153 & 0.263 & 0.634 $\pm$ 0.35 & \textbf{0.533} & 99.64\% & 390K & \textbf{89\%} / 62\% \\
+ & \ours{} + Continuum & 0.152 & 0.257 & 0.638 $\pm$ 0.36 & 0.486 & 99.64\% & 384K & 99\% / 77\% \\
+ & Oracle              & 0.152 & 0.256 & 0.491 $\pm$ 0.08 & 0.483 & 99.80\% & 376K & -- \\
 \bottomrule
 \end{tabular}}
 \end{table}
 
 Table~\ref{tab:keepup} gives the main result (plotted in Appendix Figure~\ref{fig:keepup}).
 \begin{itemize}
-  \item \textbf{Tail latency.} \ours{} cuts p99 TTFT by 56\% at 82K (1.13 to 0.50\,s) and 34\% at
-        109K (0.96 to 0.63\,s), closing 92\% and 89\% of the gap to the oracle. Its p99 also varies
-        much less across seeds (0.06 versus 0.17\,s at 82K).
+  \item \textbf{Tail latency.} \ours{} cuts pooled p99 TTFT by 55\% at 82K (1.12 to 0.51\,s) and 43\% at
+        109K (0.93 to 0.53\,s), closing 92\% and 89\% of the gap to the oracle. Its per-seed p99 also
+        varies much less (standard deviation 0.06 versus 0.17\,s at 82K).
   \item \textbf{Why.} \ours{} has 57\% fewer misses than LRU (27 versus 63, Table~\ref{tab:misses}),
         concentrated where LRU fails: misses after 5--30\,s pauses drop from 27 to 10 and after
         $\ge$30\,s pauses from 26 to 8. Recomputed tokens fall 15\% at 82K. Evicting orphan reply
@@ -292,7 +294,8 @@ Table~\ref{tab:keepup} gives the main result (plotted in Appendix Figure~\ref{fi
   \item \textbf{Continuum} gains little here (1\% and 51\% of the gap). Its pins cover only tools
         that average at most 2\,s, which hold little idle KV; longer pauses, where 53 of LRU's 63
         misses occur, get no protection and fall back to LRU. With no queue, its scheduling has
-        nothing to reorder, which is also why adding it to \ours{} changes p99 by at most 3\%.
+        nothing to reorder, which is also why adding it to \ours{} leaves pooled p99 unchanged at 82K and lowers it 9\% at 109K
+        (0.53 to 0.49\,s), within run-to-run noise.
   \item \textbf{Job completion time} (arrival to last token, which includes tool time no server can
         shorten) improves slightly: 2.0\% at 82K and 0.8\% at 109K for \ours{} (Appendix~\ref{app:jct}).
 \end{itemize}
@@ -301,14 +304,14 @@ Table~\ref{tab:keepup} gives the main result (plotted in Appendix Figure~\ref{fi
 
 \begin{table}[t]
 \centering
-\caption{The overloaded cell (82K, seed 2). Waiting is the average queue length.}
+\caption{The overloaded cell (82K, seed 2). Waiting is the average queue length; first-turn p99 is the harness's interpolated quantile.}
 \label{tab:overload}
 \small
 \begin{tabular}{lrrrrrr}
 \toprule
 Policy & p50 (s) & p99 (s) & $\le$1\,s & Recompute & First-turn p99 (s) & Waiting \\
 \midrule
-LRU (stock)         & 10.07 & 22.49 & 28.9\% & 2377K & 21.8 & 9.0 \\
+LRU (stock)         & 10.07 & 22.48 & 28.9\% & 2377K & 21.8 & 9.0 \\
 Continuum           & 0.184 & 13.95 & 88.5\% & 914K & 44.6 & 1.1 \\
 \ours{}             & 9.04 & 20.64 & 29.9\% & 2347K & 20.4 & 8.4 \\
 \ours{} + Continuum & \textbf{0.179} & \textbf{9.83} & \textbf{89.6\%} & \textbf{876K} & 26.4 & 1.0 \\
@@ -332,13 +335,13 @@ drains the queue and restores a 0.18\,s median. Adding \ours{} on top cuts p99 a
         paused sessions (tens), refreshed at most every 0.25\,s; we did not micro-benchmark it
         separately. Memory overhead is a per-session table and 50-entry ring buffers per key.
   \item \textbf{Interface cost.} The client must send a session ID and the next tool's name. Without
-        them, or before five samples of a tool exist, \ours{} behaves as LRU.
+        them, or before any five pauses have been observed, \ours{} behaves as LRU; until a tool has five samples of its own, its estimate comes from its category or the global history.
   \item \textbf{No help without memory pressure or under overload.} If nothing is evicted, order is
         irrelevant; if compute is the bottleneck, scheduling matters and eviction does not.
   \item \textbf{Prediction limits.} Some tool categories are nearly unpredictable (the
         \code{test} category has a p90/p10 pause ratio of about 230), and the policy ignores that a
-        long prefix costs more to recompute than a short one. The 9 short-pause misses \ours{}
-        still has, against 3 for the oracle, come from such cases.
+        long prefix costs more to recompute than a short one. \ours{} still has 9 misses after
+        short pauses against 3 for the oracle, all in one run (109K, seed 2).
 \end{itemize}
 
 %======================================================================
@@ -347,7 +350,7 @@ drains the queue and restores a 0.18\,s median. Adding \ours{} on top cuts p99 a
 
 \paragraph{What worked.} A small, training-free change to one function of vLLM's block pool
 recovers about 90\% of what perfect knowledge of the future would give, and it composes with
-Continuum's scheduler: the combined configuration was best or tied-best in every cell.
+Continuum's scheduler: the combined configuration was the best or within noise of the best online policy in every cell.
 
 \paragraph{What did not, and changes from the proposal.} The proposal was \emph{tool-aware KV
 tiering}: predict each pause, then keep, offload to CPU (via LMCache) or drop each paused session's
@@ -382,8 +385,8 @@ plugin.
 %======================================================================
 \section{Related Work}
 
-\paragraph{KV cache management for serving.} vLLM's PagedAttention~\cite{vllm} and SGLang's
-RadixAttention~\cite{sglang} made prefix reuse standard; both evict in LRU order. LMCache~\cite{lmcache},
+\paragraph{KV cache management for serving.} vLLM's paged KV cache~\cite{vllm} with automatic prefix caching, and SGLang's
+RadixAttention~\cite{sglang} made prefix reuse standard; both evict cached prefixes in LRU order. LMCache~\cite{lmcache},
 Mooncake~\cite{mooncake} and CachedAttention~\cite{cachedattention} extend the cache to CPU memory
 and disk; CachedAttention uses the scheduler's queue to prefetch and to choose what to demote.
 \ours{} is orthogonal to these tiers: it decides which session leaves the GPU, wherever it goes.
@@ -399,7 +402,7 @@ lengths online from tool names and conditions on elapsed time.
 
 \paragraph{Caching theory.} Belady's MIN~\cite{belady} is optimal offline with uniform miss cost;
 learned policies such as Hawkeye~\cite{hawkeye} and LRB~\cite{lrb} approximate it in CPU and CDN
-caches by predicting reuse distance. \ours{} applies the same idea with a domain-specific
+caches, by learning from Belady's past decisions or by predicting the next access time. \ours{} applies the same idea with a domain-specific
 predictor: the remaining duration of the running tool.
 
 %======================================================================
@@ -408,7 +411,7 @@ predictor: the remaining duration of the running tool.
 Stock vLLM evicts idle agent sessions in LRU order, and on our workload 86\% of its cache misses are
 avoidable by a better order alone. \ours{} ranks paused sessions by their expected remaining tool
 pause, learned online per tool, and evicts the one expected back last. On recorded SWE-bench
-sessions served by a 14B model on an A100, it cuts p99 TTFT of returning turns by 34--56\%, reaching
+sessions served by a 14B model on an A100, it cuts p99 TTFT of returning turns by 43--55\%, reaching
 89--92\% of an oracle's improvement, with no change to median latency or decode speed. Continuum's
 TTL pins add little in this regime, but its job-level scheduling is decisive under overload, where
 combining it with \ours{} gives the lowest tail. Eviction order and scheduling address different
@@ -429,8 +432,8 @@ README with setup and reproduction); engine changes in branch \code{brb} of
   KV cache time-to-live. arXiv:2511.02230, 2025.
 \bibitem{sglang} L.~Zheng et al. SGLang: Efficient execution of structured language model programs.
   In \emph{NeurIPS}, 2024.
-\bibitem{lmcache} Y.~Liu et al. LMCache: An efficient KV cache layer for enterprise-scale LLM
-  inference. 2025.
+\bibitem{lmcache} Y.~Cheng, Y.~Liu, J.~Yao, et al. LMCache: An efficient KV cache layer for
+  enterprise-scale LLM inference. arXiv:2510.09665, 2025.
 \bibitem{mooncake} R.~Qin et al. Mooncake: A KVCache-centric disaggregated architecture for LLM
   serving. In \emph{FAST}, 2025.
 \bibitem{cachedattention} B.~Gao et al. Cost-efficient large language model serving for multi-turn
@@ -438,9 +441,9 @@ README with setup and reproduction); engine changes in branch \code{brb} of
 \bibitem{infercept} R.~Abhyankar et al. InferCept: Efficient intercept support for augmented large
   language model inference. In \emph{ICML}, 2024.
 \bibitem{autellix} M.~Luo et al. Autellix: An efficient serving engine for LLM agents as general
-  programs. 2025.
+  programs. arXiv:2502.13965, 2025.
 \bibitem{kvflow} Z.~Pan et al. KVFlow: Efficient prefix caching for accelerating LLM-based
-  multi-agent workflows. 2025.
+  multi-agent workflows. In \emph{NeurIPS}, 2025.
 \bibitem{hawkeye} A.~Jain and C.~Lin. Back to the future: Leveraging Belady's algorithm for improved
   cache replacement. In \emph{ISCA}, 2016.
 \bibitem{lrb} Z.~Song et al. Learning relaxed Belady for content distribution network caching. In
@@ -476,7 +479,7 @@ Pauses $>$30\,s: share of pauses / of pause time & 1.9\% / 44.2\% \\
 Recording used Claude Haiku~5.5 via LiteLLM with mini-SWE-agent's text-based configuration and an
 added testing workflow prompt; without it, the agent rarely ran tests and pauses were about 50\,ms.
 Replayed prompts were checked to tokenise on the server exactly as in the trace (all 756 prompts),
-apart from the 15--20-token salt line; no run had an output-length mismatch or an error.
+apart from the 14--20-token salt line; no run had an output-length mismatch or an error.
 
 \section{Operating-point details}
 A load ``keeps up'' if at least 98\% of returning turns have TTFT $\le$ 2\,s, the average waiting
@@ -496,15 +499,15 @@ produced 80, 70 and 86 session arrivals in the window (expected 80).
   legend style={at={(0.5,1.03)}, anchor=south, legend columns=5, font=\footnotesize, draw=none},
   nodes near coords, every node near coord/.append style={font=\tiny, rotate=90, anchor=west},
   tick label style={font=\small}, label style={font=\small}]
-\addplot[fill=gray!55]   coordinates {(82K,1.130) (109K,0.959)};
-\addplot[fill=orange!60] coordinates {(82K,1.044) (109K,0.727)};
-\addplot[fill=teal!70]   coordinates {(82K,0.496) (109K,0.634)};
-\addplot[fill=teal!35]   coordinates {(82K,0.482) (109K,0.638)};
-\addplot[fill=white, draw=black, dashed] coordinates {(82K,0.459) (109K,0.491)};
+\addplot[fill=gray!55]   coordinates {(82K,1.119) (109K,0.935)};
+\addplot[fill=orange!60] coordinates {(82K,1.112) (109K,0.706)};
+\addplot[fill=teal!70]   coordinates {(82K,0.509) (109K,0.533)};
+\addplot[fill=teal!35]   coordinates {(82K,0.509) (109K,0.486)};
+\addplot[fill=white, draw=black, dashed] coordinates {(82K,0.452) (109K,0.483)};
 \legend{LRU (stock), Continuum, \ours{}, \ours{}+Continuum, Oracle}
 \end{axis}
 \end{tikzpicture}
-\caption{Mean per-seed p99 TTFT of returning turns when the server keeps up.}
+\caption{Pooled p99 TTFT of returning turns when the server keeps up.}
 \label{fig:keepup}
 \end{figure}
 
@@ -513,7 +516,7 @@ produced 80, 70 and 86 session arrivals in the window (expected 80).
 \begin{table}[h]
 \centering
 \caption{JCT in seconds (mean / p90) over sessions that arrived in the window and completed under
-every policy for the same seed.}
+every policy for the same seed. In the overloaded cell this is 53 of 86 sessions, biased toward short jobs.}
 \small
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{llrrrrr}
@@ -538,8 +541,9 @@ BRB_POLICY=remaining BRB_SCHED=continuum NO_LMCACHE=1 PROFILE=a100 \
 LOAD=8 POOLS="82000 109000" POLICIES="lru continuum remaining remaining+continuum oracle" \
   scripts/a100_queue.sh nocpu 14b
 
-# Tables 2-3 and the JCT table (reads results/replay/); Table 1 (needs jq)
-uv run python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle
+# Table 2 and the JCT table's first two rows (overloaded cell left out); Table 1 (needs jq)
+uv run python -m brb.compare a100-14b-nocpu lru continuum remaining remaining+continuum oracle \
+  --skip 82000/seed2
 scripts/misses.sh results/replay a100-14b-nocpu lru continuum remaining remaining+continuum oracle
 \end{verbatim}
 \end{small}
